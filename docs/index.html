@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Do graphs help find errors in school poverty data?</title>
+<style>
+body { max-width: 760px; margin: 40px auto; padding: 0 16px; font: 18px/1.6 Georgia, serif; color: #111; background: #fff; }
+img { max-width: 100%; } figure { margin: 28px 0; } figcaption { font-size: 15px; color: #555; }
+pre { background: #f6f6f4; padding: 14px; overflow-x: auto; font-size: 14px; line-height: 1.45; }
+code { font-family: Menlo, Consolas, monospace; }
+</style></head><body>
+<article>
+<h1>Do graphs help find errors in school poverty data?</h1>
+<p><em>By Jordan Abbott, for Stanford CS224W: Machine Learning with Graphs. Companion Colab linked at the end.</em></p>
+<p><strong>TL;DR.</strong> We built a graph neural network to find reporting errors in school poverty data, and it lost to XGBoost. The interesting part is why. Training on freshly injected errors every step lifted the GNN from 0.51 to 0.71 macro AUPRC, and on the same raw inputs it beat trees by about 0.23. But XGBoost on hand-built, leave-one-out comparisons still led at 0.82. Our failure analysis traces the gap to three causes: the training objective, hub aggregates that include the node being judged, and edges that cannot see a school's whole history.</p>
+<h2>Why school poverty data needs an error detector</h2>
+<p>If you study school segregation by income, you almost certainly use free and reduced-price lunch (FRL) counts. Every public school in the U.S. reports how many of its students qualify for subsidized meals to the NCES Common Core of Data (CCD). There is no other school-level poverty measure with national coverage going back decades, so FRL counts show up everywhere: segregation indices, school funding studies, accountability research.</p>
+<p>The counts are also full of errors, and not random ones. While auditing the data we found patterns like these:</p>
+<ul>
+<li><strong>Texas, 2008 to 2011.</strong> Many districts reported almost no FRL students, even in schools where most children are poor. A definition change in 2012 ended it.</li>
+<li><strong>West Virginia, 2013.</strong> 48% of schools reported zero.</li>
+<li><strong>California, 2011.</strong> Rates look shuffled among schools.</li>
+<li><strong>Community Eligibility Provision (CEP).</strong> Since 2014, high-poverty schools can serve free meals to everyone. Many then report 100% FRL regardless of how many students actually qualify.</li>
+</ul>
+<figure><img src="https://jordanabb.github.io/frl-graph-anomaly/img/fig2_texas_example.png" alt="Figure 1. A real error in our sample. Every school in this Texas district reports almost no FRL students until 2012, while Census child poverty (dashed) stays near 45%. No single school looks odd against its neighbors that year; the error shows in the district&#x27;s history and against an outside anchor."><figcaption>Figure 1. A real error in our sample. Every school in this Texas district reports almost no FRL students until 2012, while Census child poverty (dashed) stays near 45%. No single school looks odd against its neighbors that year; the error shows in the district&#x27;s history and against an outside anchor.</figcaption></figure>
+<p>Errors like these bias segregation estimates in systematic directions. Today they are found by hand, by researchers who know which states and years to distrust.</p>
+<h3>Why this is a graph problem</h3>
+<p>A reported FRL rate of 0.62 is not wrong on its own. It becomes suspicious only <em>relative to something</em>: the school's own history (it was 0.31 for five years), its district (every school says exactly 0.62), its state (half the state reports zero this year), or schools elsewhere that look like it. Every one of those comparisons is an edge.</p>
+<p>There is a second, subtler reason. Shared errors hide from local comparison. If a district copies one rate to every school, each school agrees perfectly with its district neighbors. The error shows only one level up, in the <em>absence</em> of variation among a district's schools, or in a break from each school's past. That points to a heterogeneous, multi-level, temporal graph, which is the kind of structure CS224W is about.</p>
+<p>So we asked a simple question: <strong>does message passing find these errors better than gradient-boosted trees on hand-built features?</strong> This post walks through the data, the graph, the model, the results, and a failure analysis of why the answer turned out to be "not yet".</p>
+<h2>Data and task</h2>
+<h3>The panel</h3>
+<p>We built a school-year panel from the CCD covering 10 states from 2008 to 2023: 509,592 reported school-years. Each row has the FRL count, enrollment, race, and school traits. We join two outside sources:</p>
+<ul>
+<li><strong>Census SAIPE</strong> district child poverty. CEP cannot change it, so it is an anchor the errors cannot move.</li>
+<li><strong>Food Research &amp; Action Center (FRAC)</strong> lists of CEP schools, matched to CCD by a scored match because their IDs are unreliable.</li>
+</ul>
+<p>Schools change NCES IDs more often than you would expect, so a persistent school ID links 1,796 ID changes and leaves ambiguous matches unlinked. Missing-data codes are kept and never scored. Reported zeros are scored, since many of them are errors.</p>
+<p>All results in this post use a development sample that keeps whole districts, with all their years, from Texas, New York, New Mexico and West Virginia: <strong>35,288 school-years from 2,698 schools.</strong></p>
+<h3>Labels we can trust: synthetic errors</h3>
+<p>Nobody has labeled which FRL values are wrong, and the real errors we can find by hand are biased toward the obvious ones. So we follow standard practice in anomaly detection benchmarks and <em>inject</em> errors with known labels.</p>
+<p>First we define a <strong>clean base</strong>: the 47% of records that pass rule, CEP and stability screens. Clean records serve as negatives and as the records we corrupt. Then we write five error types into them, each modeled on something the audit found:</p>
+<figure><img src="https://jordanabb.github.io/frl-graph-anomaly/img/table1_error_types.png" alt="Table 1. The five injected error types."><figcaption>Table 1. The five injected error types.</figcaption></figure>
+<p>A record counts as an error only if its rate moved by at least 5 percentage points. Smaller changes are dropped from both training and evaluation. The project also injects state-wide zeros, which every method catches and which are tested on held-out states, so this post leaves them out.</p>
+<h3>The task and the metric</h3>
+<p>The task is <strong>node classification</strong>: for each school-year node, output a score for how likely its reported FRL value is wrong.</p>
+<p>We split by <strong>whole districts</strong>, five parts stratified by state: test on one, validate on the next, train on the rest. A school's full history and its whole district stay on one side, so a model cannot learn one district's quirks and meet them again at test time. Errors are injected separately into each side.</p>
+<p>The main metric is <strong>macro AUPRC</strong>. For each error type we compute the area under the precision-recall curve of that type's errors against the clean negatives, then average the five types equally. Errors are rare and types differ a lot in how many records they touch, so plain accuracy or pooled AUPRC would mostly measure the most common type. We also report recall at a 1% false-flag rate, which matches how the scores would be used: a researcher reviews the top of the list.</p>
+<h2>The graph and the model</h2>
+<h3>A heterogeneous temporal graph</h3>
+<p>Every school-year is a node, and so is every district-year and state-year. Each comparison a human auditor would make becomes a relation:</p>
+<figure><img src="https://jordanabb.github.io/frl-graph-anomaly/img/table2_relations.png" alt="Table 2. The seven relations and the errors each should expose."><figcaption>Table 2. The seven relations and the errors each should expose.</figcaption></figure>
+<p>Two design choices protect the graph from the errors it is meant to find. Peer edges are chosen on non-FRL traits only (poverty, size, race, grade level, locale, charter status), so a corrupted FRL value cannot change who a school's peers are. And peers always come from other districts, so a district-wide error cannot contaminate them.</p>
+<figure><img src="https://jordanabb.github.io/frl-graph-anomaly/img/fig1_graph_schema.png" alt="Figure 2. The graph schema around one school-year (School 1, 2016). Temporal edges link a school&#x27;s adjacent years, hub edges link it to its district-year and state-year, peer edges reach similar schools in other districts, and lockstep edges join same-district schools with nearly identical rates."><figcaption>Figure 2. The graph schema around one school-year (School 1, 2016). Temporal edges link a school&#x27;s adjacent years, hub edges link it to its district-year and state-year, peer edges reach similar schools in other districts, and lockstep edges join same-district schools with nearly identical rates.</figcaption></figure>
+<p>In PyTorch Geometric this is a <code>HeteroData</code> object. The core of the builder looks like this:</p>
+<pre><code class="language-python">g = HeteroData()
+g[&quot;school&quot;].x = torch.as_tensor(school_features(d), dtype=torch.float)   # 18 raw attributes
+g[&quot;district&quot;].x = ...   # SAIPE poverty and size only: nothing an FRL error can change
+g[&quot;state&quot;].x = ...
+
+earlier, later = temporal_edges(d)
+g[&quot;school&quot;, &quot;prev&quot;, &quot;school&quot;].edge_index = edge(earlier, later)
+g[&quot;school&quot;, &quot;next&quot;, &quot;school&quot;].edge_index = edge(later, earlier)
+g[&quot;school&quot;, &quot;in_district&quot;, &quot;district&quot;].edge_index = edge(schools, district)
+g[&quot;district&quot;, &quot;has_school&quot;, &quot;school&quot;].edge_index = edge(district, schools)
+g[&quot;district&quot;, &quot;in_state&quot;, &quot;state&quot;].edge_index = edge(districts, district_state)
+g[&quot;state&quot;, &quot;has_district&quot;, &quot;district&quot;].edge_index = edge(district_state, districts)
+g[&quot;school&quot;, &quot;peer&quot;, &quot;school&quot;].edge_index = edge(*peer_edges(d))
+g[&quot;school&quot;, &quot;lockstep&quot;, &quot;school&quot;].edge_index = edge(*lockstep_edges(d))
+</code></pre>
+<h3>Why a standard GNN is the wrong tool, and two fixes</h3>
+<p>A GCN or GraphSAGE layer averages neighbor states. That is a low-pass filter: it pulls each node toward its neighborhood. For anomaly detection that is exactly backwards, because the anomaly <em>is</em> the part that differs from the neighborhood. Tang et al. (2022) make the same point spectrally: anomalies live in high frequencies. We made two changes to a relational GCN (R-GCN; Schlichtkrull et al., 2018).</p>
+<p><strong>1. Difference messages.</strong> A message into a school carries the neighbor's state and its <em>difference</em> from the receiving school, so a deviation survives averaging:</p>
+<figure><img src="https://jordanabb.github.io/frl-graph-anomaly/img/equation.png" alt="Equation 1. The difference-message update. Each relation r has its own weight W_r, and each message concatenates the neighbor&#x27;s state with its difference from the receiving node."><figcaption>Equation 1. The difference-message update. Each relation r has its own weight W_r, and each message concatenates the neighbor&#x27;s state with its difference from the receiving node.</figcaption></figure>
+<p>In PyG this is a few lines in <code>message</code>, where <code>x_j</code> is the sender and <code>x_i</code> the receiver:</p>
+<pre><code class="language-python">class DiffConv(MessagePassing):
+    &quot;&quot;&quot;Relation-specific message W_r [h_u || h_u - h_v], averaged over neighbors.&quot;&quot;&quot;
+
+    def __init__(self, channels, use_diff=True):
+        super().__init__(aggr=&quot;mean&quot;)
+        self.use_diff = use_diff
+        self.lin = nn.Linear(2 * channels if use_diff else channels, channels, bias=False)
+
+    def forward(self, x, edge_index):
+        x = (x, x) if isinstance(x, Tensor) else x          # (source states, target states)
+        return self.propagate(edge_index, x=x, size=(x[0].size(0), x[1].size(0)))
+
+    def message(self, x_j, x_i):
+        return self.lin(torch.cat([x_j, x_j - x_i], dim=-1) if self.use_diff else x_j)
+</code></pre>
+<p><strong>2. Spread at hub nodes.</strong> A district that copied one rate to every school has a perfectly normal <em>mean</em> and an abnormal <em>spread</em>: zero. A mean aggregator cannot see that. Following PNA (Corso et al., 2020), edges from schools up to a district, and from districts up to a state, aggregate with mean, standard deviation, min and max. PyG's <code>MultiAggregation</code> does this in one line:</p>
+<pre><code class="language-python">class HubConv(MessagePassing):
+    &quot;&quot;&quot;Members into a hub: mean, std, min and max of member states, then an MLP.&quot;&quot;&quot;
+
+    def __init__(self, channels, aggrs=(&quot;mean&quot;, &quot;std&quot;, &quot;min&quot;, &quot;max&quot;)):
+        super().__init__(aggr=MultiAggregation(list(aggrs), mode=&quot;cat&quot;))
+        self.mlp = nn.Sequential(nn.Linear(len(aggrs) * channels, channels), nn.ReLU(),
+                                 nn.Linear(channels, channels))
+
+    def forward(self, x, edge_index):
+        x = (x, x) if isinstance(x, Tensor) else x
+        return self.mlp(self.propagate(edge_index, x=x, size=(x[0].size(0), x[1].size(0))))
+
+    def message(self, x_j):
+        return x_j
+</code></pre>
+<p><code>HeteroConv</code> then assigns the right operator to each relation, and the network stacks two residual layers:</p>
+<pre><code class="language-python">def _conv(edge_type, hidden):
+    src, _, dst = edge_type
+    if dst in {&quot;district&quot;, &quot;state&quot;} and LEVEL[src] &lt; LEVEL[dst]:
+        return HubConv(hidden)                         # upward into a hub: spread matters
+    return DiffConv(hidden, use_diff=dst == &quot;school&quot;)  # into a school: differences matter
+
+for conv, roots in zip(self.convs, self.roots):
+    messages = conv(h, edges)                          # summed over relations per node type
+    h = {t: h[t] + dropout(relu(roots[t](h[t]) + messages[t])) for t in h}
+logit = self.head(h[&quot;school&quot;])
+</code></pre>
+<p>We call this model the <strong>difference R-GCN</strong>. It has 64 hidden channels, two layers, dropout 0.2, and trains full-batch with Adam, because the whole training graph fits in one step.</p>
+<h3>What we compared it against</h3>
+<p>The project compared ten graph methods, from fixed rules to learned networks: GraphSAGE, a plain R-GCN, a heterogeneous graph transformer (HGT), a band-pass GNN, a GRU plus GNN, a masked autoencoder, a lockstep (copy) detector, a factor graph, and XGBoost on graph summaries. This post focuses on the comparisons that explain the outcome:</p>
+<ul>
+<li><strong>XGBoost on raw node features.</strong> The same 18 inputs a school node sees, with no graph. Does the graph add information?</li>
+<li><strong>XGBoost on graph summaries.</strong> Raw features plus 1-hop and 2-hop neighbor aggregates along each relation, and hub statistics.</li>
+<li><strong>XGBoost on hand-built features.</strong> 97 columns of comparisons an expert would compute: the school's gap from its own other years, from its district without it, and from its state without its district; the spread and ties within its district; the largest break anywhere in its history. Every one is <strong>leave-one-out</strong>: it never includes the record being judged.</li>
+</ul>
+<h2>Training: the objective turned out to matter most</h2>
+<p>The loss is binary cross-entropy on school nodes, restricted to records with trustworthy labels: injected errors and clean negatives. Two smaller details matter for this data:</p>
+<ul>
+<li><strong>Hiding future years.</strong> With probability 0.3, a training step drops every temporal edge that crosses a random year, as if the data ended there. The newest year in real use has no <code>next</code> edge, and the model has to work there too.</li>
+<li><strong>Checkpointing on mean per-type AUPRC.</strong> We keep the step with the best validation score. If that score pools all types, it mostly tracks the most common type. In the full project, state-wide zeros were 60% of positives and pooled validation sat near 0.96 the whole time, so it could not pick a good step.</li>
+</ul>
+<p>The bigger choice is <strong>which injected errors the model trains on.</strong> The usual recipe injects errors once and trains on that fixed copy. With synthetic labels we do not have to. We can draw <em>fresh</em> errors: several independently injected copies of the training districts, cycled one per step. The real graph stays fixed. Only which nodes are corrupted, and how, changes.</p>
+<pre><code class="language-python">sets = [(build_graph(frame), eval_mask(labels), labels.is_error) for frame, labels in copies]
+for step in range(steps):
+    g, mask, y = sets[step % len(sets)]                  # a different injected copy each step
+    edges = hide_across_cutoff(g, rng) if rng.random() &lt; 0.3 else g.edge_index_dict
+    logits = net(g.x_dict, edges)
+    loss = F.binary_cross_entropy_with_logits(logits[mask], y[mask])
+    optimizer.zero_grad(); loss.backward(); optimizer.step()
+    if (step + 1) % 25 == 0:
+        keep_if_best(macro_auprc(net, val_graph, val_labels))   # mean over error types
+</code></pre>
+<p>We used 8 copies and up to 800 full-batch steps. This is data augmentation in the same sense as random crops for images, and it is common in synthetic anomaly detection. In self-supervised anomaly detection such as CutPaste (Li et al., 2021), a new synthetic anomaly is generated for every batch. The next section shows why it mattered so much here.</p>
+<h2>Results</h2>
+<h3>First round: every graph network trailed</h3>
+<p>Our first benchmark trained each method once on one injected copy. XGBoost on hand-built features scored 0.79 macro AUPRC. The best learned GNNs were the graph transformer at 0.57 and our difference R-GCN at 0.53; GraphSAGE and a plain R-GCN were below 0.45. The difference messages did help where we expected, raising one-year shocks from 0.08 to 0.25, and the spread-aware hubs raised district copies from 0.24 to 0.40. They barely moved the average.</p>
+<figure><img src="https://jordanabb.github.io/frl-graph-anomaly/img/fig8_architectures.png" alt="Figure 3. The first-round architecture comparison. Mean AUPRC over six injected error types, including state-wide zeros, one split per type. Every learned graph network trailed both XGBoost models by at least 0.16."><figcaption>Figure 3. The first-round architecture comparison. Mean AUPRC over six injected error types, including state-wide zeros, one split per type. Every learned graph network trailed both XGBoost models by at least 0.16.</figcaption></figure>
+<p>This matches GADBench (Tang et al., 2023), where tree ensembles often beat GNNs on graph anomaly detection. But "trees win" is not an explanation. So we ran a set of small experiments to find out why.</p>
+<h3>After the fixes: the graph helps, hand-built features help more</h3>
+<p>The main comparison below averages 6 runs: 3 district splits times 2 seeds. Every model except one trains on the same 8 fresh injected copies.</p>
+<figure><img src="https://jordanabb.github.io/frl-graph-anomaly/img/table3_main_results.png" alt="Table 3. Main results, mean of six runs."><figcaption>Table 3. Main results, mean of six runs.</figcaption></figure>
+<figure><img src="https://jordanabb.github.io/frl-graph-anomaly/img/fig3_main_result.png" alt="Figure 4. The main result. Large dots are means over six runs (three district splits by two seeds), small dots are single runs, and bars show the range. Blue models are GNNs; gray models are XGBoost. Fresh errors move the GNN past XGBoost on the same raw inputs, but not past hand-built features."><figcaption>Figure 4. The main result. Large dots are means over six runs (three district splits by two seeds), small dots are single runs, and bars show the range. Blue models are GNNs; gray models are XGBoost. Fresh errors move the GNN past XGBoost on the same raw inputs, but not past hand-built features.</figcaption></figure>
+<p>Three things stand out.</p>
+<ol>
+<li><strong>The graph carries real information.</strong> On the same 18 raw inputs, the GNN with fresh errors beats XGBoost by about 0.23. Trees cannot recover a school's history or its district's spread from one row; message passing can.</li>
+<li><strong>Fresh errors are worth 0.20.</strong> The same network, the same graph, the same number of steps: only the training errors changed. The gain held on every split, between 0.16 and 0.23.</li>
+<li><strong>Hand-built features still win.</strong> Adding them to the GNN brings it to 0.77, a tie with XGBoost on graph summaries. XGBoost on the hand-built features alone leads by 0.04 to 0.07 on every split.</li>
+</ol>
+<p>The per-type view shows where the gaps are. CEP ceilings and near-zero runs are easy for everyone, since a rate near 0 or 1 in a poor school is visible from the row itself. District copies separate the models with a graph from XGBoost on raw features (0.10). One-year shocks and level breaks separate the GNN from the hand-built features, and level breaks stay hard for every model.</p>
+<figure><img src="https://jordanabb.github.io/frl-graph-anomaly/img/fig4_per_type.png" alt="Figure 5. Performance on each error type, a breakdown by data subset. Easy types are visible from the row itself. District copies need the graph or graph-like features. Level breaks, which need a school&#x27;s whole history, stay hard for everyone."><figcaption>Figure 5. Performance on each error type, a breakdown by data subset. Easy types are visible from the row itself. District copies need the graph or graph-like features. Level breaks, which need a school&#x27;s whole history, stay hard for everyone.</figcaption></figure>
+<h2>Why the graph trails: a failure analysis</h2>
+<p>We ran four small experiments, each meant to isolate one possible cause. Unless noted, they use one district split and the same injections.</p>
+<h3>1. Learning curves: the network memorized its training errors</h3>
+<p>We logged training, validation and test AUPRC every 100 steps for 3,000 steps of the original setup. Training AUPRC reached 1.0 within about 300 steps and stayed there. Per-type validation and test AUPRC stayed between about 0.35 and 0.55 the whole time.</p>
+<p>With one injected copy there are only a few hundred corrupted training nodes, and every one sits at a fixed position in a fixed graph. A 2-layer network with 64 channels can learn <em>which</em> nodes are corrupted instead of <em>what a corruption looks like</em>. More steps cannot fix that, which is why training longer did not help.</p>
+<p>The curves also exposed a second problem. Checkpoints were chosen on pooled validation AUPRC, and pooled validation sat flat near 0.96 because easy state-wide zeros were 60% of validation positives. The selection signal was blind to the types that mattered.</p>
+<figure><img src="https://jordanabb.github.io/frl-graph-anomaly/img/fig5_memorization.png" alt="Figure 6. Memorization, seen in the learning curves of the difference R-GCN trained on one injected copy. Training AUPRC saturates almost at once. Pooled validation, which chose the checkpoint, stays flat near 0.96 because easy state-wide zeros dominate it, while the per-type scores that matter stay near 0.5."><figcaption>Figure 6. Memorization, seen in the learning curves of the difference R-GCN trained on one injected copy. Training AUPRC saturates almost at once. Pooled validation, which chose the checkpoint, stays flat near 0.96 because easy state-wide zeros dominate it, while the per-type scores that matter stay near 0.5.</figcaption></figure>
+<h3>2. Features, learner, or graph?</h3>
+<p>To separate three explanations, we trained cells that differ in one factor at a time, all on one injected copy:</p>
+<figure><img src="https://jordanabb.github.io/frl-graph-anomaly/img/table4_decomposition.png" alt="Table 4. Separating features, learner and graph, one district split."><figcaption>Table 4. Separating features, learner and graph, one district split.</figcaption></figure>
+<p>Read it in pairs. <strong>Features</strong> matter most: hand-built features lift every learner. <strong>Learner</strong> matters next: on identical hand-built inputs, trees beat an MLP by 0.10, the familiar result that tree ensembles beat neural nets on tabular data (Grinsztajn et al., 2022). And in this regime the <strong>graph</strong> added nothing: the GNN on raw features tied XGBoost on raw features, and the GNN with hand features did worse than an MLP with the same features and no graph.</p>
+<h3>3. Ablations: one fix at a time</h3>
+<p>We then changed one thing at a time from the baseline GNN:</p>
+<ul>
+<li><strong>Checkpoint on per-type AUPRC</strong> instead of pooled: 0.43 to 0.45.</li>
+<li><strong>Type-balanced loss</strong>, so each type's positives carry equal weight: 0.52.</li>
+<li><strong>Series edges</strong> linking every pair of a school's years, so one layer sees its whole history: 0.51.</li>
+<li><strong>Drop lockstep edges</strong>, which are dense and uninformative in CEP districts where every school reports 100%: 0.52.</li>
+<li><strong>Fresh injected errors</strong>: 0.70.</li>
+<li><strong>All of the above together</strong>: 0.65.</li>
+</ul>
+<p>Only fresh errors moved the needle much, and it moved every type: district copies from 0.43 to 0.91, one-year shocks from 0.29 to 0.54, CEP ceilings from 0.57 to 0.95.</p>
+<p>Is that just more data? A control says no. Giving the trees the same 8 fresh copies did nothing for XGBoost on raw features (0.48 to 0.46) and helped XGBoost on hand-built features less (0.74 to 0.80). Fresh errors fix a problem specific to a high-capacity model that can memorize node identities.</p>
+<figure><img src="https://jordanabb.github.io/frl-graph-anomaly/img/fig6_fixes.png" alt="Figure 7. Ablation study, one change at a time from the baseline GNN, on one district split. Only fresh injected errors close most of the gap to XGBoost on hand-built features (dashed line)."><figcaption>Figure 7. Ablation study, one change at a time from the baseline GNN, on one district split. Only fresh injected errors close most of the gap to XGBoost on hand-built features (dashed line).</figcaption></figure>
+<h3>4. A linear probe: what did message passing compute?</h3>
+<p>If message passing works as intended, the school embedding should encode the comparisons an expert would build by hand. We fit a ridge regression from each school's final embedding to each hand-built feature, on training schools, and measured R² on test schools. The floor is the same regression from the 18 raw inputs. A target the embedding predicts no better than the raw inputs is one the network did not compute from its neighbors.</p>
+<p>The GNN did learn several comparisons that no single row contains: the gap from last year (R² 0.32 against −0.04 from raw inputs), the gap from adjacent years (0.39 against −0.01), the spread of the district's rates (0.25 against −0.24), and the share of the district tied with the school (0.35 against 0.02). This is message passing doing its job.</p>
+<p>Two targets it did not learn point straight at the remaining gap:</p>
+<ul>
+<li><strong>The size of the largest break in a school's history</strong> stayed far below zero. With adjacent-year edges and two layers, a school sees at most two years in each direction. A level break needs the whole series. That is why level breaks stay the hardest type.</li>
+<li><strong>The gap from the district without the school</strong> was no better than the raw inputs (0.55 against 0.54). The hub node's aggregate includes the school being judged, so a school that copies its district pulls the hub toward itself. The hand-built version excludes the record, which is exactly the leave-one-out principle the GNN lacks.</li>
+</ul>
+<figure><img src="https://jordanabb.github.io/frl-graph-anomaly/img/fig7_probe.png" alt="Figure 8. An explainability probe. Each row is a hand-built feature; dots show how well a linear read-out recovers it from the raw node inputs (gray) and from the trained GNN&#x27;s embeddings (blue). The gaps where blue does not move, the leave-one-out district gap and the largest break in a school&#x27;s history, match the GNN&#x27;s weakest error types."><figcaption>Figure 8. An explainability probe. Each row is a hand-built feature; dots show how well a linear read-out recovers it from the raw node inputs (gray) and from the trained GNN&#x27;s embeddings (blue). The gaps where blue does not move, the leave-one-out district gap and the largest break in a school&#x27;s history, match the GNN&#x27;s weakest error types.</figcaption></figure>
+<h3>Mechanisms, summarized</h3>
+<figure><img src="https://jordanabb.github.io/frl-graph-anomaly/img/table5_mechanisms.png" alt="Table 5. The mechanisms behind the gap, the evidence for each, and whether it is fixed."><figcaption>Table 5. The mechanisms behind the gap, the evidence for each, and whether it is fixed.</figcaption></figure>
+<h2>Takeaways</h2>
+<p><strong>A negative result can still be informative.</strong> Our GNN did not beat the best baseline. But the analysis shows the graph is not useless: on equal inputs it adds about 0.23 macro AUPRC, and a probe shows it computes history and district comparisons that no single row contains. The gap to hand-built XGBoost has specific, nameable causes.</p>
+<p><strong>With synthetic labels, train on fresh errors.</strong> If your positives are injected, inject new ones during training. For our GNN this was worth more than every architectural change combined. Without it, a GNN learns node identities, and no amount of training fixes that.</p>
+<p><strong>Check your checkpoint signal.</strong> A pooled validation metric dominated by one easy class can stay flat at 0.96 while the classes you care about sit near 0.5.</p>
+<p><strong>Leave-one-out is an inductive bias GNNs lack by default.</strong> Hand-built anomaly features compare a record with its context <em>excluding itself</em>. A hub node that aggregates its members includes the very node being judged, and a shared error pulls the context toward itself. A message-passing scheme that masks the receiving node from its own hub aggregate is a natural next step.</p>
+<p><strong>Match the receptive field to the error.</strong> A level break is a property of a whole series. Two hops along adjacent-year edges see five years at most. Series edges were the right idea, though they did not help on their own under the old objective; they deserve a retest with fresh errors.</p>
+<p><strong>What we would try next:</strong></p>
+<ol>
+<li>Leave-one-out hub messages, where a district's message to a school excludes that school's own contribution.</li>
+<li>Series edges and direct state-to-school edges, retested with fresh errors.</li>
+<li>A plain neural net with the hand-built features and fresh errors, to measure exactly what the graph adds once those features are in.</li>
+<li>Checking the top-ranked records against hand-coded real errors, since every number here is on synthetic errors.</li>
+</ol>
+<p><strong>Caveats.</strong> All numbers are on injected errors in a four-state sample. The main comparison covers three district splits and two seeds; the ablations and the probe use one split. Graph methods in the first round were not all trained for the same number of steps.</p>
+<h2>Code and Colab</h2>
+<p>The companion Colab is a self-contained re-implementation of the pipeline in one documented PyTorch Geometric notebook of about 950 lines, with an explanation before each step. It loads the 35,288-row sample, injects the five error types, builds the <code>HeteroData</code> graph, defines <code>DiffConv</code>, <code>HubConv</code> and the difference R-GCN, trains with fresh errors, compares against both XGBoost baselines, and reproduces the learning-curve and probe analyses. It runs in about 20 minutes on a Colab CPU, or about 7 with <code>QUICK = True</code>.</p>
+<ul>
+<li>Colab notebook: <a href="https://colab.research.google.com/github/jordanabb/frl-graph-anomaly/blob/main/colab/frl_graph_errors.ipynb">Open in Colab</a></li>
+<li>Code: <a href="https://github.com/jordanabb/frl-graph-anomaly">github.com/jordanabb/frl-graph-anomaly</a>. Data sample: <code>frl_dev_sample.parquet</code> (670 KB), public CCD and SAIPE data</li>
+<li>Medium: <strong>@jbabbott</strong></li>
+</ul>
+<p>The notebook runs one split and one seed, so its numbers differ a little from the six-run averages above. The ordering is the same: XGBoost on raw features 0.49, the GNN on one copy 0.49, the GNN with fresh errors 0.64, the GNN with hand features 0.79, and XGBoost on hand-built features 0.81. Its learning curves show the memorization effect directly:</p>
+<figure><img src="https://jordanabb.github.io/frl-graph-anomaly/img/fig9_colab_curves.png" alt="Figure 9. Output from the Colab. Left: trained on one injected copy, the GNN&#x27;s training score saturates and validation stalls. Right: with fresh errors each step, the two curves stay close and validation keeps improving. The dotted line marks the kept checkpoint."><figcaption>Figure 9. Output from the Colab. Left: trained on one injected copy, the GNN&#x27;s training score saturates and validation stalls. Right: with fresh errors each step, the two curves stay close and validation keeps improving. The dotted line marks the kept checkpoint.</figcaption></figure>
+<h2>References</h2>
+<ul>
+<li>Beutel, A., et al. (2013). CopyCatch: Stopping group attacks by spotting lockstep behavior in social networks. WWW.</li>
+<li>Census Bureau. Small Area Income and Poverty Estimates (SAIPE).</li>
+<li>Chen, T., &amp; Guestrin, C. (2016). XGBoost: A scalable tree boosting system. KDD.</li>
+<li>Corso, G., et al. (2020). Principal neighbourhood aggregation for graph nets. NeurIPS.</li>
+<li>Fey, M., &amp; Lenssen, J. E. (2019). Fast graph representation learning with PyTorch Geometric. ICLR Workshop.</li>
+<li>Grinsztajn, L., Oyallon, E., &amp; Varoquaux, G. (2022). Why do tree-based models still outperform deep learning on tabular data? NeurIPS Datasets and Benchmarks.</li>
+<li>Hamilton, W., Ying, R., &amp; Leskovec, J. (2017). Inductive representation learning on large graphs. NeurIPS.</li>
+<li>Hu, Z., et al. (2020). Heterogeneous graph transformer. WWW.</li>
+<li>Li, C.-L., et al. (2021). CutPaste: Self-supervised learning for anomaly detection and localization. CVPR.</li>
+<li>National Center for Education Statistics. Common Core of Data (CCD).</li>
+<li>Owens, A., Reardon, S. F., &amp; Jencks, C. (2016). Income segregation between schools and school districts. American Educational Research Journal.</li>
+<li>Schlichtkrull, M., et al. (2018). Modeling relational data with graph convolutional networks. ESWC.</li>
+<li>Tang, J., et al. (2022). Rethinking graph neural networks for anomaly detection. ICML.</li>
+<li>Tang, J., et al. (2023). GADBench: Revisiting and benchmarking supervised graph anomaly detection. NeurIPS Datasets and Benchmarks.</li>
+</ul>
+</article></body></html>
