@@ -1,0 +1,20 @@
+.venv/
+__pycache__/
+*.egg-info/
+.pytest_cache/
+.DS_Store
+data/
+runs/
+# Not for the public repository
+*.pptx
+~$*
+*.pdf
+!reports/course_report_neurips/main.pdf
+reports/rule_based_anomaly_candidates.csv
+reports/course_report_neurips/*.aux
+reports/course_report_neurips/*.bbl
+reports/course_report_neurips/*.blg
+reports/course_report_neurips/*.fdb_latexmk
+reports/course_report_neurips/*.fls
+reports/course_report_neurips/*.log
+reports/course_report_neurips/*.out

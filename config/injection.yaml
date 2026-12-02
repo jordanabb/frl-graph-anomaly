@@ -1,0 +1,34 @@
+# Injected error types (Section 4 of PLAN.md). `rate` is the share of eligible
+# units corrupted, scaled by the run's rate multiplier. Near-zero runs were added
+# to the design set after the Phase 1 audit, as a trial (D7).
+design: [state_zero, near_zero_run, district_copy, one_year_shock, level_break, cep_ceiling]
+locked_novel: [scrambled_state_year, coarsening, sector_state_year, regional_shift, carry_forward,
+               reduced_dropped, within_district_swap, scale_error]
+negative_controls: [ctrl_enrollment, ctrl_race, cep_under_10]
+# D9 (2026-11-14): every known type may be used for training and type-aimed
+# features. The locked list is kept so results can still be reported by set.
+unlocked: true
+
+min_label_change: 0.05      # smaller FRL-rate changes are left out of loss and metrics
+min_unit_clean_share: 0.5   # a shared error needs a unit mostly in the clean base
+
+params:
+  state_zero: {rate: 0.02, min_rows: 5}
+  near_zero_run: {rate: 0.05, min_rows: 12, min_years: 4, years: [2, 4], min_rate: 0.40,
+                  school_share: [0.85, 1.0], zero_share: 0.75, max_nonzero_rate: 0.03}
+  district_copy: {rate: 0.01, min_rows: 3}
+  one_year_shock: {rate: 0.003, factor: [1.4, 3.0]}
+  level_break: {rate: 0.003, min_years: 4, factor: [1.25, 2.0]}
+  cep_ceiling: {rate: 0.004, min_years: 3, ceiling: [0.95, 1.0], max_rate: 0.90, min_gain: 0.10,
+                mark_cep_share: 0.5}
+  scrambled_state_year: {rate: 0.02, min_rows: 5, share: [0.3, 0.7]}
+  coarsening: {rate: 0.02, min_rows: 5, grids: [0.1, 0.2, 0.25], min_change: 0.01}
+  sector_state_year: {rate: 0.02, min_rows: 5, factor: [1.3, 2.0]}
+  regional_shift: {rate: 0.01, min_rows: 5, factor: [1.3, 2.0]}
+  carry_forward: {rate: 0.002, years: [1, 3]}
+  reduced_dropped: {rate: 0.002}
+  within_district_swap: {rate: 0.005, min_rows: 2}
+  scale_error: {rate: 0.002}
+  ctrl_enrollment: {rate: 0.003, factor: [1.25, 2.0]}
+  ctrl_race: {rate: 0.003}
+  cep_under_10: {rate: 0.003, gain: [0.03, 0.095], max_rate: 0.90}

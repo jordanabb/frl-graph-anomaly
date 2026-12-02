@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "frl-anomaly"
+version = "0.1.0"
+description = "Estimate the probability that each reported FRL value in the CCD is incorrect"
+authors = [{ name = "Jordan Abbott" }]
+requires-python = ">=3.10"
+dependencies = [
+  "numpy", "pandas", "pyarrow", "pyyaml", "scipy", "scikit-learn",
+  "xgboost", "ruptures", "tabulate",
+]
+
+[project.optional-dependencies]
+gnn = ["torch", "torch_geometric"]
+dev = ["pytest"]
+
+[tool.setuptools.packages.find]
+include = ["src*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

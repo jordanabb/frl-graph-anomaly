@@ -1,0 +1,15 @@
+# FRAC CEP lists, already matched to CCD by the frac_matching project. FRAC IDs and
+# names are unreliable, so its fields are evidence, never keys.
+source_dir: /Users/jordanabbott/frac_matching/output
+trust:
+  # panel_fill and carry_years reuse another year's match without this row's own
+  # evidence, and they agree least with CCD (88% and 91%).
+  untrusted_tiers: [panel_fill, carry_years]
+  # FRAC enrollment over CCD enrollment; far outside this suggests the wrong school.
+  enrollment_ratio: [0.5, 2.0]
+isp_valid: [0.0, 1.0]
+# CCD lunch_program is disregarded for a state-year when, among schools FRAC lists
+# as CEP, too few are CEP in CCD. Its "not CEP" answers there are then not evidence.
+ccd_check:
+  min_rows: 30
+  min_agreement: 0.5

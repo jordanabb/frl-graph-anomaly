@@ -1,0 +1,140 @@
+\documentclass{article}
+\usepackage[final]{neurips_2022}
+% remove the first-page conference notice
+\makeatletter
+\renewcommand{\@notice}{}
+\makeatother
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[hidelinks]{hyperref}
+\usepackage{url}
+\usepackage{booktabs}
+\usepackage{amsmath,amsfonts,amssymb}
+\IfFileExists{microtype.sty}{\usepackage{microtype}}{}
+\usepackage{xcolor}
+\usepackage{tikz}
+\IfFileExists{enumitem.sty}{\usepackage{enumitem}\setlist{nosep,leftmargin=1.4em}}{}
+
+\definecolor{seen}{RGB}{140,140,130}
+\definecolor{unseen}{RGB}{205,205,198}
+\definecolor{accent}{RGB}{42,110,210}
+
+\title{Graph Methods for Detecting Errors in School Poverty Data:\\ Preliminary Findings}
+\author{Jordan Abbott\\PhD Student, Education Data Science\\}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+On synthetic errors in a four-state sample, the best graph method is boosted trees on graph summaries, but a non-graph XGBoost model still scores higher. Methods trained on injected errors do much better on error types they have seen in training than on new ones. These results are preliminary: nothing has yet been checked against real, hand-coded errors.
+\end{abstract}
+
+\section{Problem}
+
+Research on school segregation relies on school-level free and reduced-price lunch (FRL) counts from the NCES Common Core of Data (CCD)~\citep{nces_ccd}. These records contain systematic errors that bias segregation estimates~\citep{owens2016income}, and finding them is largely manual. Some states report zeros for unknown counts, some districts report one value for every school, and under the Community Eligibility Provision (CEP) schools can report near 100\% regardless of actual eligibility.
+
+We treat this as node classification on a temporal graph: for each school-year, score how likely its reported FRL value is wrong. Graphs fit because an error is usually visible only relative to something else, such as the school's own history, its district or its state. A shared error also hides from local comparison, since a miscopied district looks internally consistent.
+
+\section{Data and processing}
+
+The panel covers 509,592 reported school-years in 10 states (CA, DE, GA, IL, MA, NM, NY, TN, TX, WV) from 2008 to 2023. CCD supplies FRL counts, enrollment, race and school traits. Census SAIPE~\citep{census_saipe} supplies district child poverty, which CEP does not affect. Food Research \& Action Center (FRAC) lists~\citep{frac_cep} supply CEP participation; their IDs and names are unreliable, so they are used only through scored matches.
+
+\begin{enumerate}
+  \item \textbf{Link schools over time.} A persistent school ID bridges 1,796 NCES ID changes; ambiguous matches stay unlinked.
+  \item \textbf{Keep missing codes.} Missing-data codes are preserved and not scored. Reported zeros are scored.
+  \item \textbf{Add context.} SAIPE poverty is joined by district, and CEP, pandemic and known reporting-change years are flagged.
+  \item \textbf{Audit for real errors.} Examples include Texas 2008--11 near-zero values in high-poverty schools, West Virginia 2013 at 48\% zeros, and a scrambled-looking California 2011. These shaped the error types we inject.
+  \item \textbf{Define a clean base.} 293,899 records (57.7\%) pass rule, CEP and stability screens. They serve as negatives and as the records we corrupt.
+  \item \textbf{Inject synthetic errors.} Real errors have no complete labels, so we corrupt clean records and record exactly what changed. There are six types: state-year zeros, multi-year near-zero runs, district copying, one-year shocks, persistent level breaks and CEP ceilings. Eight more types stay locked for the final evaluation.
+\end{enumerate}
+
+\paragraph{Development sample.} To save compute, results use whole districts sampled from TX, NY, NM and WV: 35,288 school-years from 2,698 schools.
+
+\paragraph{Evaluation.} The main metric is AUPRC, computed per error type against clean records and averaged equally over the six types. School and district types are tested on held-out districts, and state zeros on a held-out state. To mimic errors we did not anticipate, each learned model is also retrained without one type and tested only on that type (``unseen'').
+
+\section{Graph and methods}
+
+Each school-year, district-year and state-year is a node. Edges link a school to its adjacent years, its district and state, its 5 most similar schools in other districts (chosen on non-FRL traits so a corrupted value cannot change them), and same-district schools with nearly identical rates.
+
+We compare ten graph methods that range from fixed rules to fully learned networks. The proposed model is a relational GCN~\citep{schlichtkrull2018modeling} with two changes. Messages into a school carry its difference from each neighbor, so deviations are not smoothed away:
+\begin{equation}
+h_v^{(l+1)} = h_v^{(l)} + \sigma\Big( W_0 h_v^{(l)} + \sum_{r} \frac{1}{|N_r(v)|} \sum_{u \in N_r(v)} W_r \big[\, h_u^{(l)} \,\|\, (h_u^{(l)} - h_v^{(l)}) \,\big] \Big).
+\end{equation}
+District and state nodes collect the spread of their schools, not just the mean, following PNA~\citep{corso2020principal}, so identical copied values stand out. Baselines include GraphSAGE~\citep{hamilton2017inductive}, a plain R-GCN, a graph transformer~\citep{hu2020heterogeneous}, a band-pass GNN~\citep{tang2022rethinking}, a GRU plus GNN, a masked autoencoder, a lockstep (copy) detector~\citep{beutel2013copycatch}, a factor graph, and boosted trees on graph summaries. A hand-built XGBoost model~\citep{chen2016xgboost} without graph structure is the main non-graph reference.
+
+\section{Preliminary findings}
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[x=9cm,y=0.42cm,font=\small]
+  % axis
+  \draw[gray!50] (0.2,0.4) -- (0.85,0.4);
+  \foreach \t in {0.2,0.4,0.6,0.8} {
+    \draw[gray!50] (\t,0.4) -- (\t,0.25);
+    \node[below,gray] at (\t,0.25) {\footnotesize \t};
+  }
+  \node[gray] at (0.525,-1.1) {\footnotesize Mean AUPRC over six injected error types};
+  % rows: y, label, unseen, seen
+  \foreach \y/\lab/\lo/\hi in {
+     11/{XGBoost, hand-built (non-graph)}/0.603/0.785,
+     9/{Graph transformer (300 ep.)}/0.394/0.572,
+     8/{Factor graph}/0.529/0.546,
+     7/{Difference R-GCN (300 ep.)}/0.393/0.527,
+     6/{Band-pass GNN (50 ep.)}/0.386/0.441,
+     5/{GraphSAGE (50 ep.)}/0.309/0.431,
+     4/{GRU plus GNN (50 ep.)}/0.264/0.402,
+     2/{Plain R-GCN (50 ep.)}/0.303/0.348} {
+    \node[left] at (0.15,\y) {\lab};
+    \draw[seen!60,line width=1pt] (\lo,\y) -- (\hi,\y);
+    \fill[unseen] (\lo,\y) circle (3pt);
+    \fill[seen] (\hi,\y) circle (3pt);
+    \node[left,gray] at (\lo-0.008,\y) {\footnotesize\pgfmathprintnumber[fixed,precision=2,zerofill]{\lo}};
+    \node[right] at (\hi+0.008,\y) {\footnotesize\pgfmathprintnumber[fixed,precision=2,zerofill]{\hi}};
+  }
+  % leading graph method in accent
+  \node[left,font=\small\bfseries] at (0.15,10) {Boosted trees on graph summaries};
+  \draw[accent!60,line width=1pt] (0.443,10) -- (0.733,10);
+  \fill[accent!45] (0.443,10) circle (3pt);
+  \fill[accent] (0.733,10) circle (3pt);
+  \node[left,gray] at (0.435,10) {\footnotesize 0.44};
+  \node[right] at (0.741,10) {\footnotesize 0.73};
+  % label-free methods
+  \foreach \y/\lab/\v in {3/{Lockstep detector}/0.353, 1/{Masked-FRL autoencoder (50 ep.)}/0.267} {
+    \node[left] at (0.15,\y) {\lab};
+    \draw[seen,line width=1pt] (\v,\y) circle (3pt);
+    \node[right] at (\v+0.008,\y) {\footnotesize\pgfmathprintnumber[fixed,precision=2,zerofill]{\v}};
+  }
+  % legend
+  \fill[seen] (-0.05,12.6) circle (3pt); \node[right] at (-0.04,12.6) {\footnotesize Type seen in training};
+  \fill[unseen] (0.30,12.6) circle (3pt); \node[right] at (0.31,12.6) {\footnotesize Type never seen};
+  \draw[seen,line width=1pt] (0.60,12.6) circle (3pt); \node[right] at (0.61,12.6) {\footnotesize No injected labels used};
+\end{tikzpicture}
+\caption{XGBoost leads, and most methods drop on error types they have not seen. Mean AUPRC over six injected error types, one split per type (district fold 0 for five types; New Mexico held out for state zero), three injection draws, four-state development sample. Methods marked 50 ep.\ were trained for fewer epochs than those marked 300 ep.}
+\label{fig:barbell}
+\end{figure}
+
+\paragraph{XGBoost outperforms the graph methods on most tasks.} The hand-built XGBoost model, which uses no graph structure, leads every graph method in both settings (Figure~\ref{fig:barbell}). Among graph methods, boosted trees on graph summaries come closest. This matches GADBench~\citep{tang2023gadbench}, where tree models often beat GNNs on anomaly detection.
+
+\paragraph{A model that generalizes to new error types is hard to get.} Every method trained on injected labels scores much lower on error types it never saw. Trees on graph summaries fall from 0.73 to 0.44, and the deep GNNs to about 0.39 or less. The factor graph barely changes because it fits only a few parameters, but across all six folds it and the trees tie at about 0.43.
+
+\paragraph{Knowing the error type improves performance.} The gap is largest for types that are hard to spot without examples. Trees on graph summaries reach 0.96 on district copying when it is in training and 0.12 when it is not. This suggests a practical path: detect broadly, then use type-specific models or rules for known error patterns.
+
+\paragraph{Results by error type.} State zeros and near-zero runs are caught by most methods, while persistent level breaks are caught by none. The proposed GCN changes help the types they target, with difference messages raising one-year shocks from 0.08 to 0.25 and spread at hubs raising district copying from 0.24 to 0.40, but they barely move the overall mean.
+
+These are synthetic-error results on one split per type, and only two GNNs were trained to 300 epochs, so the ranking may still change.
+
+\section{Next steps}
+
+\begin{enumerate}
+  \item Train every graph network for the same number of epochs across all folds, so the comparison is fair.
+  \item Test deeper models or direct state-to-school links, so shared state-level errors reach each school.
+  \item Test whether graph methods can identify an error's type once it is flagged, since knowing the type helps detection. Types differ partly in who else is affected, which is relational information.
+  \item Combine graph methods, including lockstep and graph-summary scores as GNN inputs.
+  \item Calibrate scores on held-out injected data so they can be read as probabilities.
+  \item Unlock the eight held-back error types once, run the final evaluation on all 10 states, and check against hand-coded real errors.
+\end{enumerate}
+
+\bibliographystyle{plainnat}
+\bibliography{references}
+
+\end{document}

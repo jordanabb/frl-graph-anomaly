@@ -1,0 +1,26 @@
+# M1 rules. `hard` violations are logically certain; `soft` are suspicious only.
+# The weight is the M1 score when the rule fires (the highest firing rule wins).
+hard:
+  rate_gt_1: 1.0
+  negative_count: 1.0
+  parts_mismatch: 1.0
+  state_all_zero: 1.0
+soft:
+  state_zero_mass: 0.8
+  district_all_zero: 0.7
+  zero_value: 0.5
+  district_identical: 0.4
+thresholds:
+  parts_tolerance: 1          # students, |free + reduced - frl|
+  state_all_zero_share: 0.95  # of reported records in the state-year
+  state_zero_mass_share: 0.20
+  district_min_schools: 3
+  rate_round_digits: 3
+# Extra screens that define the clean base for injection. They are not M1 rules.
+clean_base:
+  max_rate: 0.97
+  min_enrollment: 20
+  race_sum_tolerance: 0.10
+  max_adjacent_change: 0.20
+  max_gap_from_own_median: 0.40  # catches runs of wrong years, which look smooth
+  min_years_for_own_median: 4

@@ -1,0 +1,6 @@
+# Study scope (D5). Year is the fall of the school year: 2011 means 2011-12.
+states: {TX: 48, CA: 6, NY: 36, MA: 25, IL: 17, TN: 47, WV: 54, DE: 10, NM: 35, GA: 13}
+first_year: 2008
+last_year: 2023
+# CCD school_status codes for schools not operating that year.
+closed_status: [2, 6, 7]

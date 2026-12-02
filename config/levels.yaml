@@ -1,0 +1,11 @@
+# Level registry. Each line defines a unit by the columns that identify it within
+# a year. Adding a line adds the level everywhere levels are used, including the
+# p_error_<level> output columns. `core` levels get leave-unit-out masks.
+levels:
+  school: [psid]
+  district: [leaid]
+  state: [fips]
+  county: [county_code]
+  state_charter_sector: [fips, charter]
+  state_school_level: [fips, school_level]
+core: [school, district, state]

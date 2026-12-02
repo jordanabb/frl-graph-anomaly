@@ -1,0 +1,8 @@
+# Whole districts with all their years. Sizes are starting points (Section 8).
+# Smoke pairs Texas (2012 definition change) with West Virginia (real zero mass
+# in 2013, FRL absent after 2020), so both paths run through the code.
+seed: 20261109
+profiles:
+  smoke: {states: [TX, WV], n_districts: 20, folds: 1, gnn_epochs: 2, train_rate_multiplier: 10, test_rate_multiplier: 5, test_draws: 1, include_m3r: false, gnn_rotations: [0, 1]}
+  dev: {states: [TX, NY, NM, WV], district_frac: 0.15, folds: 3, gnn_epochs: 50, train_rate_multiplier: 10, test_rate_multiplier: 5, test_draws: 3, include_m3r: false, gnn_rotations: [0, 3]}
+  full: {states: all, district_frac: 1.0, folds: 5, gnn_epochs: 200, train_rate_multiplier: 5, test_rate_multiplier: 5, test_draws: 3, include_m3r: false, gnn_rotations: [0, 5]}

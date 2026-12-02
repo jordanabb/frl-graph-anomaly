@@ -1,0 +1,79 @@
+m2:
+  min_years: 5          # shorter series get no M2 score (Section 5)
+  esd_max_frac: 0.3
+  esd_alpha: 0.05
+  pelt_min_size: 2
+  pelt_penalty: 3.0     # multiplies noise variance times log(n)
+  noise_floor: 0.01
+m3:
+  n_estimators: 400
+  max_depth: 5
+  learning_rate: 0.05
+  subsample: 0.8
+  colsample_bytree: 0.8
+  min_child_weight: 2
+  early_stopping_rounds: 30
+  # Extra training records with the later or earlier years hidden, so the model
+  # learns to score the most recent year and 2008 from one side (D2).
+  one_sided_cutoffs: 3
+m13:                    # type experts (D9): one softmax head over none + every known type
+  n_estimators: 500
+  max_depth: 6
+  learning_rate: 0.05
+  subsample: 0.8
+  colsample_bytree: 0.7
+  min_child_weight: 2
+  early_stopping_rounds: 30
+  one_sided_cutoffs: 3
+m4:
+  passes: 2
+  folds: 3
+  quantiles: [0.05, 0.25, 0.5, 0.75, 0.95]
+  scale_floor: 0.02     # about the sampling noise of a rate in a 300-student school
+  n_estimators: 150
+  max_depth: 4
+  learning_rate: 0.08
+  subsample: 0.8
+  colsample_bytree: 0.8
+  light: {folds: 2, n_estimators: 60} # one-pass version that feeds M3
+  enrollment_jump: 1.25 # beyond this ratio to typical, residuals use typical enrollment
+  two_groups:
+    max_points: 20000
+    grid: 1024
+    clip_sigmas: 12
+    share_floor: 0.05   # minimum null scale for statistics that are shares of a unit
+    min_local_units: 200 # below this, use tail-area false discovery instead of a density
+graph:
+  peer_k: 5
+  peer_candidates: 35
+m6:
+  min_rows: 3
+  tolerance_floor: 0.002
+m5:
+  iterations: 20
+  damping: 0.5
+  school_prior: 0.02
+  evidence_clip: [0.001, 0.999]
+  # Few parameters, chosen on separately injected validation data.
+  default: {c_district: 0.8, c_state: 0.8, persist_school: 0.3, persist_unit: 0.5, beta: 0.1, min_log_lr: -1.0}
+  grid:
+    c_district: [0.5, 0.8, 0.95]
+    c_state: [0.5, 0.8, 0.95]
+    persist_school: [0.02, 0.3, 0.6, 0.9]  # 0.02 equals the prior, which turns it off
+    persist_unit: [0.02, 0.5, 0.9]
+    beta: [0.03, 0.1, 0.3]
+    min_log_lr: [-2.0, -1.0, -0.5]
+  sweeps: 2
+gnn:
+  hidden: 64
+  layers: 2
+  dropout: 0.2
+  learning_rate: 0.002
+  weight_decay: 0.00001
+  eval_every: 5
+  hide_year_probability: 0.3  # per epoch, hides other years across a random cutoff (D2)
+  wavelet_order: 2
+  hgt_heads: 2
+  m8_passes: 5                # each pass hides one fifth of schools' FRL values
+  m8_hide_share: 0.2
+  m8_robust_clip: 5.0

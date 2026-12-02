@@ -1,0 +1,19 @@
+# Structural-change table. Year is the fall of the school year.
+cep:
+  nationwide_year: 2014
+  # IL's 2011 start is well sourced. Sources conflict on whether NY/WV or GA/MA
+  # came in 2012 versus 2013, so all four use the earlier year. This only widens
+  # the window in which unobserved CEP is treated as possible.
+  first_year_by_state: {IL: 2011, NY: 2012, WV: 2012, GA: 2012, MA: 2012}
+  possible_rate_floor: 0.90
+pandemic_waiver_years: [2019, 2020, 2021]  # SY 2019-20 spring through 2021-22
+# Reporting changes documented outside this data.
+documented_changes:
+  - {state: TX, year: 2012, type: definition_change, note: "Named in the proposal; mean rate rises 10 points"}
+# State-years the Phase 1 audit found anomalous, listed for review.
+observed_issues:
+  - {state: CA, year: 2011, type: scrambled_year, note: "Correlation with both neighbors 0.40 while neighbors agree at 0.84; 37% missing"}
+  - {state: WV, year: 2013, type: zero_mass, note: "48% zeros; correlation with prior year 0.03"}
+  - {state: NM, year: 2014, type: out_of_step_year, note: "Correlation with both neighbors 0.72 while neighbors agree at 0.86"}
+  - {state: DE, year: 2013, type: level_break, note: "Median school falls 13 points and stays at the new level"}
+  - {state: NM, year: 2023, type: rate_above_one, note: "120 records with FRL above enrollment; last data year"}

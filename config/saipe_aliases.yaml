@@ -1,0 +1,4 @@
+# LEAs that SAIPE publishes under another ID. These are matched before the
+# nearest-host fallback, and their schools can then serve as hosts.
+aliases:
+  - {state: NY, lea_name_regex: "^(?:NEW YORK CITY GEOGRAPHIC DISTRICT|NYC )", saipe_leaid: "3620580", note: "NYC geographic districts report citywide"}
