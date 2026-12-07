@@ -112,6 +112,11 @@ def to_html(md: str) -> str:
     body = markdown.markdown(md, extensions=["fenced_code"])
     for key, block in figures.items():
         body = body.replace(f"<p>{key}</p>", block)
+    # Medium's importer drops newlines inside <pre><code> and adds an empty block
+    # for the inner <code>. A bare <pre> with <br> line breaks imports intact.
+    body = re.sub(r"<pre><code[^>]*>(.*?)</code></pre>",
+                  lambda m: "<pre>" + m.group(1).rstrip("\n").replace("\n", "<br>") + "</pre>",
+                  body, flags=re.S)
     title = re.search(r"<h1>(.*?)</h1>", body).group(1)
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">

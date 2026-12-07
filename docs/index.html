@@ -51,69 +51,17 @@ code { font-family: Menlo, Consolas, monospace; }
 <p>Two design choices protect the graph from the errors it is meant to find. Peer edges are chosen on non-FRL traits only (poverty, size, race, grade level, locale, charter status), so a corrupted FRL value cannot change who a school's peers are. And peers always come from other districts, so a district-wide error cannot contaminate them.</p>
 <figure><img src="https://jordanabb.github.io/frl-graph-anomaly/img/fig1_graph_schema.png" alt="Figure 2. The graph schema around one school-year (School 1, 2016). Temporal edges link a school&#x27;s adjacent years, hub edges link it to its district-year and state-year, peer edges reach similar schools in other districts, and lockstep edges join same-district schools with nearly identical rates."><figcaption>Figure 2. The graph schema around one school-year (School 1, 2016). Temporal edges link a school&#x27;s adjacent years, hub edges link it to its district-year and state-year, peer edges reach similar schools in other districts, and lockstep edges join same-district schools with nearly identical rates.</figcaption></figure>
 <p>In PyTorch Geometric this is a <code>HeteroData</code> object. The core of the builder looks like this:</p>
-<pre><code class="language-python">g = HeteroData()
-g[&quot;school&quot;].x = torch.as_tensor(school_features(d), dtype=torch.float)   # 18 raw attributes
-g[&quot;district&quot;].x = ...   # SAIPE poverty and size only: nothing an FRL error can change
-g[&quot;state&quot;].x = ...
-
-earlier, later = temporal_edges(d)
-g[&quot;school&quot;, &quot;prev&quot;, &quot;school&quot;].edge_index = edge(earlier, later)
-g[&quot;school&quot;, &quot;next&quot;, &quot;school&quot;].edge_index = edge(later, earlier)
-g[&quot;school&quot;, &quot;in_district&quot;, &quot;district&quot;].edge_index = edge(schools, district)
-g[&quot;district&quot;, &quot;has_school&quot;, &quot;school&quot;].edge_index = edge(district, schools)
-g[&quot;district&quot;, &quot;in_state&quot;, &quot;state&quot;].edge_index = edge(districts, district_state)
-g[&quot;state&quot;, &quot;has_district&quot;, &quot;district&quot;].edge_index = edge(district_state, districts)
-g[&quot;school&quot;, &quot;peer&quot;, &quot;school&quot;].edge_index = edge(*peer_edges(d))
-g[&quot;school&quot;, &quot;lockstep&quot;, &quot;school&quot;].edge_index = edge(*lockstep_edges(d))
-</code></pre>
+<pre>g = HeteroData()<br>g[&quot;school&quot;].x = torch.as_tensor(school_features(d), dtype=torch.float)   # 18 raw attributes<br>g[&quot;district&quot;].x = ...   # SAIPE poverty and size only: nothing an FRL error can change<br>g[&quot;state&quot;].x = ...<br><br>earlier, later = temporal_edges(d)<br>g[&quot;school&quot;, &quot;prev&quot;, &quot;school&quot;].edge_index = edge(earlier, later)<br>g[&quot;school&quot;, &quot;next&quot;, &quot;school&quot;].edge_index = edge(later, earlier)<br>g[&quot;school&quot;, &quot;in_district&quot;, &quot;district&quot;].edge_index = edge(schools, district)<br>g[&quot;district&quot;, &quot;has_school&quot;, &quot;school&quot;].edge_index = edge(district, schools)<br>g[&quot;district&quot;, &quot;in_state&quot;, &quot;state&quot;].edge_index = edge(districts, district_state)<br>g[&quot;state&quot;, &quot;has_district&quot;, &quot;district&quot;].edge_index = edge(district_state, districts)<br>g[&quot;school&quot;, &quot;peer&quot;, &quot;school&quot;].edge_index = edge(*peer_edges(d))<br>g[&quot;school&quot;, &quot;lockstep&quot;, &quot;school&quot;].edge_index = edge(*lockstep_edges(d))</pre>
 <h3>Why a standard GNN is the wrong tool, and two fixes</h3>
 <p>A GCN or GraphSAGE layer averages neighbor states. That is a low-pass filter: it pulls each node toward its neighborhood. For anomaly detection that is exactly backwards, because the anomaly <em>is</em> the part that differs from the neighborhood. Tang et al. (2022) make the same point spectrally: anomalies live in high frequencies. We made two changes to a relational GCN (R-GCN; Schlichtkrull et al., 2018).</p>
 <p><strong>1. Difference messages.</strong> A message into a school carries the neighbor's state and its <em>difference</em> from the receiving school, so a deviation survives averaging:</p>
 <figure><img src="https://jordanabb.github.io/frl-graph-anomaly/img/equation.png" alt="Equation 1. The difference-message update. Each relation r has its own weight W_r, and each message concatenates the neighbor&#x27;s state with its difference from the receiving node."><figcaption>Equation 1. The difference-message update. Each relation r has its own weight W_r, and each message concatenates the neighbor&#x27;s state with its difference from the receiving node.</figcaption></figure>
 <p>In PyG this is a few lines in <code>message</code>, where <code>x_j</code> is the sender and <code>x_i</code> the receiver:</p>
-<pre><code class="language-python">class DiffConv(MessagePassing):
-    &quot;&quot;&quot;Relation-specific message W_r [h_u || h_u - h_v], averaged over neighbors.&quot;&quot;&quot;
-
-    def __init__(self, channels, use_diff=True):
-        super().__init__(aggr=&quot;mean&quot;)
-        self.use_diff = use_diff
-        self.lin = nn.Linear(2 * channels if use_diff else channels, channels, bias=False)
-
-    def forward(self, x, edge_index):
-        x = (x, x) if isinstance(x, Tensor) else x          # (source states, target states)
-        return self.propagate(edge_index, x=x, size=(x[0].size(0), x[1].size(0)))
-
-    def message(self, x_j, x_i):
-        return self.lin(torch.cat([x_j, x_j - x_i], dim=-1) if self.use_diff else x_j)
-</code></pre>
+<pre>class DiffConv(MessagePassing):<br>    &quot;&quot;&quot;Relation-specific message W_r [h_u || h_u - h_v], averaged over neighbors.&quot;&quot;&quot;<br><br>    def __init__(self, channels, use_diff=True):<br>        super().__init__(aggr=&quot;mean&quot;)<br>        self.use_diff = use_diff<br>        self.lin = nn.Linear(2 * channels if use_diff else channels, channels, bias=False)<br><br>    def forward(self, x, edge_index):<br>        x = (x, x) if isinstance(x, Tensor) else x          # (source states, target states)<br>        return self.propagate(edge_index, x=x, size=(x[0].size(0), x[1].size(0)))<br><br>    def message(self, x_j, x_i):<br>        return self.lin(torch.cat([x_j, x_j - x_i], dim=-1) if self.use_diff else x_j)</pre>
 <p><strong>2. Spread at hub nodes.</strong> A district that copied one rate to every school has a perfectly normal <em>mean</em> and an abnormal <em>spread</em>: zero. A mean aggregator cannot see that. Following PNA (Corso et al., 2020), edges from schools up to a district, and from districts up to a state, aggregate with mean, standard deviation, min and max. PyG's <code>MultiAggregation</code> does this in one line:</p>
-<pre><code class="language-python">class HubConv(MessagePassing):
-    &quot;&quot;&quot;Members into a hub: mean, std, min and max of member states, then an MLP.&quot;&quot;&quot;
-
-    def __init__(self, channels, aggrs=(&quot;mean&quot;, &quot;std&quot;, &quot;min&quot;, &quot;max&quot;)):
-        super().__init__(aggr=MultiAggregation(list(aggrs), mode=&quot;cat&quot;))
-        self.mlp = nn.Sequential(nn.Linear(len(aggrs) * channels, channels), nn.ReLU(),
-                                 nn.Linear(channels, channels))
-
-    def forward(self, x, edge_index):
-        x = (x, x) if isinstance(x, Tensor) else x
-        return self.mlp(self.propagate(edge_index, x=x, size=(x[0].size(0), x[1].size(0))))
-
-    def message(self, x_j):
-        return x_j
-</code></pre>
+<pre>class HubConv(MessagePassing):<br>    &quot;&quot;&quot;Members into a hub: mean, std, min and max of member states, then an MLP.&quot;&quot;&quot;<br><br>    def __init__(self, channels, aggrs=(&quot;mean&quot;, &quot;std&quot;, &quot;min&quot;, &quot;max&quot;)):<br>        super().__init__(aggr=MultiAggregation(list(aggrs), mode=&quot;cat&quot;))<br>        self.mlp = nn.Sequential(nn.Linear(len(aggrs) * channels, channels), nn.ReLU(),<br>                                 nn.Linear(channels, channels))<br><br>    def forward(self, x, edge_index):<br>        x = (x, x) if isinstance(x, Tensor) else x<br>        return self.mlp(self.propagate(edge_index, x=x, size=(x[0].size(0), x[1].size(0))))<br><br>    def message(self, x_j):<br>        return x_j</pre>
 <p><code>HeteroConv</code> then assigns the right operator to each relation, and the network stacks two residual layers:</p>
-<pre><code class="language-python">def _conv(edge_type, hidden):
-    src, _, dst = edge_type
-    if dst in {&quot;district&quot;, &quot;state&quot;} and LEVEL[src] &lt; LEVEL[dst]:
-        return HubConv(hidden)                         # upward into a hub: spread matters
-    return DiffConv(hidden, use_diff=dst == &quot;school&quot;)  # into a school: differences matter
-
-for conv, roots in zip(self.convs, self.roots):
-    messages = conv(h, edges)                          # summed over relations per node type
-    h = {t: h[t] + dropout(relu(roots[t](h[t]) + messages[t])) for t in h}
-logit = self.head(h[&quot;school&quot;])
-</code></pre>
+<pre>def _conv(edge_type, hidden):<br>    src, _, dst = edge_type<br>    if dst in {&quot;district&quot;, &quot;state&quot;} and LEVEL[src] &lt; LEVEL[dst]:<br>        return HubConv(hidden)                         # upward into a hub: spread matters<br>    return DiffConv(hidden, use_diff=dst == &quot;school&quot;)  # into a school: differences matter<br><br>for conv, roots in zip(self.convs, self.roots):<br>    messages = conv(h, edges)                          # summed over relations per node type<br>    h = {t: h[t] + dropout(relu(roots[t](h[t]) + messages[t])) for t in h}<br>logit = self.head(h[&quot;school&quot;])</pre>
 <p>We call this model the <strong>difference R-GCN</strong>. It has 64 hidden channels, two layers, dropout 0.2, and trains full-batch with Adam, because the whole training graph fits in one step.</p>
 <h3>What we compared it against</h3>
 <p>The project compared ten graph methods, from fixed rules to learned networks: GraphSAGE, a plain R-GCN, a heterogeneous graph transformer (HGT), a band-pass GNN, a GRU plus GNN, a masked autoencoder, a lockstep (copy) detector, a factor graph, and XGBoost on graph summaries. This post focuses on the comparisons that explain the outcome:</p>
@@ -129,16 +77,7 @@ logit = self.head(h[&quot;school&quot;])
 <li><strong>Checkpointing on mean per-type AUPRC.</strong> We keep the step with the best validation score. If that score pools all types, it mostly tracks the most common type. In the full project, state-wide zeros were 60% of positives and pooled validation sat near 0.96 the whole time, so it could not pick a good step.</li>
 </ul>
 <p>The bigger choice is <strong>which injected errors the model trains on.</strong> The usual recipe injects errors once and trains on that fixed copy. With synthetic labels we do not have to. We can draw <em>fresh</em> errors: several independently injected copies of the training districts, cycled one per step. The real graph stays fixed. Only which nodes are corrupted, and how, changes.</p>
-<pre><code class="language-python">sets = [(build_graph(frame), eval_mask(labels), labels.is_error) for frame, labels in copies]
-for step in range(steps):
-    g, mask, y = sets[step % len(sets)]                  # a different injected copy each step
-    edges = hide_across_cutoff(g, rng) if rng.random() &lt; 0.3 else g.edge_index_dict
-    logits = net(g.x_dict, edges)
-    loss = F.binary_cross_entropy_with_logits(logits[mask], y[mask])
-    optimizer.zero_grad(); loss.backward(); optimizer.step()
-    if (step + 1) % 25 == 0:
-        keep_if_best(macro_auprc(net, val_graph, val_labels))   # mean over error types
-</code></pre>
+<pre>sets = [(build_graph(frame), eval_mask(labels), labels.is_error) for frame, labels in copies]<br>for step in range(steps):<br>    g, mask, y = sets[step % len(sets)]                  # a different injected copy each step<br>    edges = hide_across_cutoff(g, rng) if rng.random() &lt; 0.3 else g.edge_index_dict<br>    logits = net(g.x_dict, edges)<br>    loss = F.binary_cross_entropy_with_logits(logits[mask], y[mask])<br>    optimizer.zero_grad(); loss.backward(); optimizer.step()<br>    if (step + 1) % 25 == 0:<br>        keep_if_best(macro_auprc(net, val_graph, val_labels))   # mean over error types</pre>
 <p>We used 8 copies and up to 800 full-batch steps. This is data augmentation in the same sense as random crops for images, and it is common in synthetic anomaly detection. In self-supervised anomaly detection such as CutPaste (Li et al., 2021), a new synthetic anomaly is generated for every batch. The next section shows why it mattered so much here.</p>
 <h2>Results</h2>
 <h3>First round: every graph network trailed</h3>
