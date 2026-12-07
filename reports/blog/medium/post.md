@@ -75,16 +75,26 @@ In PyTorch Geometric this is a `HeteroData` object. The core of the builder look
 ```python
 g = HeteroData()
 g["school"].x = torch.as_tensor(school_features(d), dtype=torch.float)   # 18 raw attributes
-g["district"].x = ...   # SAIPE poverty and size only: nothing an FRL error can change
-g["state"].x = ...
+
+# Every school-year belongs to one district-year node and one state-year node.
+district = d.groupby(["leaid", "year"]).ngroup().to_numpy()
+state = d.groupby(["fips", "year"]).ngroup().to_numpy()
+n_district = district.max() + 1
+
+# Hub inputs carry only context an FRL error cannot change: SAIPE poverty and size.
+pov = pd.Series(d.saipe_pov.to_numpy()).groupby(district).mean().fillna(0.0).to_numpy()
+g["district"].x = torch.as_tensor(np.column_stack([pov, np.log1p(np.bincount(district)) / 6.0]), dtype=torch.float)
+g["state"].x = torch.as_tensor(np.log1p(np.bincount(state))[:, None] / 10.0, dtype=torch.float)
 
 earlier, later = temporal_edges(d)
-g["school", "prev", "school"].edge_index = edge(earlier, later)
-g["school", "next", "school"].edge_index = edge(later, earlier)
+g["school", "prev", "school"].edge_index = edge(earlier, later)    # message from last year
+g["school", "next", "school"].edge_index = edge(later, earlier)    # message from next year
+schools = np.arange(len(d))
 g["school", "in_district", "district"].edge_index = edge(schools, district)
 g["district", "has_school", "school"].edge_index = edge(district, schools)
-g["district", "in_state", "state"].edge_index = edge(districts, district_state)
-g["state", "has_district", "district"].edge_index = edge(district_state, districts)
+district_state = pd.Series(state).groupby(district).first().to_numpy()
+g["district", "in_state", "state"].edge_index = edge(np.arange(n_district), district_state)
+g["state", "has_district", "district"].edge_index = edge(district_state, np.arange(n_district))
 g["school", "peer", "school"].edge_index = edge(*peer_edges(d))
 g["school", "lockstep", "school"].edge_index = edge(*lockstep_edges(d))
 ```
@@ -170,15 +180,32 @@ The loss is binary cross-entropy on school nodes, restricted to records with tru
 The bigger choice is **which injected errors the model trains on.** The usual recipe injects errors once and trains on that fixed copy. With synthetic labels we do not have to. We can draw *fresh* errors: several independently injected copies of the training districts, cycled one per step. The real graph stays fixed. Only which nodes are corrupted, and how, changes.
 
 ```python
-sets = [(build_graph(frame), eval_mask(labels), labels.is_error) for frame, labels in copies]
-for step in range(steps):
-    g, mask, y = sets[step % len(sets)]                  # a different injected copy each step
-    edges = hide_across_cutoff(g, rng) if rng.random() < 0.3 else g.edge_index_dict
-    logits = net(g.x_dict, edges)
-    loss = F.binary_cross_entropy_with_logits(logits[mask], y[mask])
-    optimizer.zero_grad(); loss.backward(); optimizer.step()
-    if (step + 1) % 25 == 0:
-        keep_if_best(macro_auprc(net, val_graph, val_labels))   # mean over error types
+# Core of GNNDetector.fit: `copies` holds 8 independently injected versions of the training districts.
+val_frame, val_labels = val
+sets = []
+for frame, labels in copies:
+    g = self.graph(frame, fit=True)
+    mask = torch.as_tensor(eval_mask(labels))    # injected errors and clean negatives only
+    y = torch.as_tensor(labels.is_error.to_numpy(), dtype=torch.float)
+    sets.append((g, mask, y))
+
+for step in range(self.steps):
+    g, mask, y = sets[step % len(sets)]          # a different injected copy each step
+    self.net.train()
+    if rng.random() < self.hide_prob:            # 0.3: pretend the data ends at a random year
+        edges = hide_across_cutoff(g, rng)
+    else:
+        edges = {k: g[k].edge_index for k in g.edge_types}
+    logits = self.net({t: g[t].x for t in g.node_types}, edges)
+    loss = nn.functional.binary_cross_entropy_with_logits(logits[mask], y[mask])
+    optimizer.zero_grad()
+    loss.backward()
+    optimizer.step()
+    if (step + 1) % EVAL_EVERY == 0:              # checkpoint on mean AUPRC over error types
+        val_macro = macro_auprc(self.score(val_frame), val_labels)
+        if val_macro > best:
+            best, best_state = val_macro, copy.deepcopy(self.net.state_dict())
+self.net.load_state_dict(best_state)
 ```
 
 We used 8 copies and up to 800 full-batch steps. This is data augmentation in the same sense as random crops for images, and it is common in synthetic anomaly detection. In self-supervised anomaly detection such as CutPaste (Li et al., 2021), a new synthetic anomaly is generated for every batch. The next section shows why it mattered so much here.
