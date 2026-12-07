@@ -114,8 +114,9 @@ def to_html(md: str) -> str:
         body = body.replace(f"<p>{key}</p>", block)
     # Medium's importer drops newlines inside <pre><code> and adds an empty block
     # for the inner <code>. A bare <pre> with <br> line breaks imports intact.
+    # Blank lines get a non-breaking space so Medium does not split the block there.
     body = re.sub(r"<pre><code[^>]*>(.*?)</code></pre>",
-                  lambda m: "<pre>" + m.group(1).rstrip("\n").replace("\n", "<br>") + "</pre>",
+                  lambda m: "<pre>" + re.sub(r"\n[ \t]*\n", "\n\u00a0\n", m.group(1).rstrip("\n")).replace("\n", "<br>") + "</pre>",
                   body, flags=re.S)
     title = re.search(r"<h1>(.*?)</h1>", body).group(1)
     return f"""<!doctype html>
